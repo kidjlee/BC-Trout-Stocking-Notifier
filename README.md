@@ -1,6 +1,6 @@
 # 🎣 BC Fish Stocking Notifier
 
-[![Daily Fish Stocking Check](https://github.com/kidjlee/bc-fish-stocking-notifier/actions/workflows/daily_check.yml/badge.svg)](https://github.com/kidjlee/bc-fish-stocking-notifier/actions/workflows/daily_check.yml)
+[![Daily Fish Stocking Check](https://github.com/kidjlee/BC-Trout-Stocking-Notifier/actions/workflows/daily_check.yml/badge.svg)](https://github.com/kidjlee/BC-Trout-Stocking-Notifier/actions/workflows/daily_check.yml)
 
 A zero-cost, zero-server bot that watches the [GoFishBC stocking report](https://www.gofishbc.com/stocked-fish/)
 for the **Lower Mainland (Region 2)** and sends you a **Telegram** message
@@ -53,15 +53,15 @@ If nothing new was stocked, the bot **sends nothing** (a silent run).
 
 ```
 GitHub Actions (cron)  ──►  main.py
-                              ├─ scraper.py   → GET gofishbc.com (Region 2 HTML table)
+                              ├─ scraper.py   → GET gofishbc.com stocking REST API (Region 2)
                               ├─ compare with data/seen_events.json
                               └─ notifier.py  → Telegram Bot API → your phone
                             commit updated seen_events.json back to repo
 ```
 
-The stocking report is served as plain server-rendered HTML (the data is in the
-page table when you pass `?region=LOWER MAINLAND`), so no headless browser is
-required — just `requests` + `BeautifulSoup`.
+The stocking report page is a JavaScript app, but it loads release data from a
+public REST API (`/wp-json/ffsbc-stocking/v1/releases`). The bot calls that API
+for Region 2 (Lower Mainland), so no headless browser is required.
 
 ---
 
@@ -147,10 +147,10 @@ normal, not a bug.
 ## Project layout
 
 ```
-bc-fish-stocking-notifier/
+BC-Trout-Stocking-Notifier/
 ├── .github/workflows/daily_check.yml   # GitHub Actions cron workflow
 ├── data/seen_events.json               # tracks previously seen events
-├── scraper.py                          # fetches + parses GoFishBC data
+├── scraper.py                          # fetches GoFishBC stocking releases
 ├── notifier.py                         # sends the Telegram message
 ├── main.py                             # orchestrates a full run
 ├── requirements.txt                    # Python dependencies

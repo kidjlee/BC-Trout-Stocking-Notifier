@@ -1,28 +1,29 @@
 """Fetch and parse the GoFishBC stocking report.
 
-The stocking report at https://www.gofishbc.com/stocked-fish/ is rendered
-server-side: requesting the page with a ``region`` query parameter returns the
-fully populated HTML table (id ``report_table``). No JavaScript rendering or
-headless browser is required -- a plain HTTP GET plus BeautifulSoup is enough.
+The public stocking page at https://www.gofishbc.com/stocked-fish/ is a
+JavaScript app. It loads release data from the WordPress REST API:
 
-The region filter value for the Lower Mainland (Region 2) is the literal string
-``LOWER MAINLAND`` (the site filters by region *name*, not number).
+    GET /wp-json/ffsbc-stocking/v1/releases
+
+A plain HTTP GET with a browser User-Agent is enough; no headless browser is
+required. Region 2 is the Lower Mainland.
 """
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import requests
-from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
 
-STOCKING_URL = "https://www.gofishbc.com/stocked-fish/"
-DEFAULT_REGION = "LOWER MAINLAND"
+STOCKING_PAGE_URL = "https://www.gofishbc.com/stocked-fish/"
+RELEASES_URL = "https://www.gofishbc.com/wp-json/ffsbc-stocking/v1/releases"
+DEFAULT_REGION = "2"
+HISTORY_START = "1990-01-01"
 
 # A realistic browser User-Agent. Some WAFs reject the default requests UA.
 USER_AGENT = (
@@ -31,46 +32,38 @@ USER_AGENT = (
     "Chrome/124.0.0.0 Safari/537.36"
 )
 
-# Column order of the rendered #report_table, used to map <td> cells to keys.
-COLUMNS = [
-    "date",
-    "waterbody",
-    "town",
-    "species",
-    "strain",
-    "genotype",
-    "life_stage",
-    "avg_size_g",
-    "quantity",
-]
-
 MAX_ATTEMPTS = 3
 BACKOFF_BASE_SECONDS = 2
 REQUEST_TIMEOUT_SECONDS = 30
 
 
-def fetch_page(region: str = DEFAULT_REGION, *, session: requests.Session | None = None) -> str:
-    """Fetch the stocking report HTML for a region with retries + backoff.
+def _headers(*, accept: str) -> dict[str, str]:
+    return {
+        "User-Agent": USER_AGENT,
+        "Accept": accept,
+        "Referer": STOCKING_PAGE_URL,
+    }
 
-    Raises the last ``requests`` exception if all attempts fail so the caller
-    can decide how to handle a total failure.
-    """
-    sess = session or requests.Session()
-    headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"}
-    params = {"region": region}
 
+def _get_with_retries(
+    session: requests.Session,
+    url: str,
+    *,
+    params: dict[str, str] | None = None,
+    accept: str,
+) -> requests.Response:
     last_error: Exception | None = None
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
-            logger.info("Fetching stocking report (attempt %d/%d) for region=%r", attempt, MAX_ATTEMPTS, region)
-            resp = sess.get(
-                STOCKING_URL,
+            logger.info("GET %s (attempt %d/%d)", url, attempt, MAX_ATTEMPTS)
+            resp = session.get(
+                url,
                 params=params,
-                headers=headers,
+                headers=_headers(accept=accept),
                 timeout=REQUEST_TIMEOUT_SECONDS,
             )
             resp.raise_for_status()
-            return resp.text
+            return resp
         except requests.RequestException as exc:
             last_error = exc
             logger.warning("Fetch attempt %d failed: %s", attempt, exc)
@@ -79,50 +72,81 @@ def fetch_page(region: str = DEFAULT_REGION, *, session: requests.Session | None
                 logger.info("Retrying in %ds...", sleep_for)
                 time.sleep(sleep_for)
 
-    raise last_error if last_error else RuntimeError("Failed to fetch stocking report")
+    raise last_error if last_error else RuntimeError(f"Failed to fetch {url}")
 
 
-def event_id(event: dict[str, Any]) -> str:
-    """Return a stable, unique id for a stocking event used for de-duplication."""
-    key = "|".join(
-        str(event.get(field, ""))
-        for field in ("date", "waterbody", "town", "species", "strain", "genotype", "life_stage", "quantity")
+def _normalize_release(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Map one API release onto the event dict used by the rest of the bot."""
+    release_id = row.get("id")
+    if release_id is None:
+        return None
+
+    quantity = row.get("qty", "")
+    size = row.get("sizeG", "")
+    return {
+        "id": str(release_id),
+        "date": str(row.get("date") or ""),
+        "waterbody": str(row.get("water") or ""),
+        "town": str(row.get("town") or ""),
+        "species": str(row.get("species") or ""),
+        "strain": str(row.get("strain") or ""),
+        "genotype": str(row.get("ploidy") or ""),
+        "life_stage": str(row.get("stage") or ""),
+        "avg_size_g": "" if size in (None, "") else str(size),
+        "quantity": "" if quantity in (None, "") else str(quantity),
+    }
+
+
+def fetch_releases(
+    region: str = DEFAULT_REGION,
+    *,
+    session: requests.Session | None = None,
+    start: str = HISTORY_START,
+    end: str | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch stocking releases for a region from the GoFishBC REST API."""
+    sess = session or requests.Session()
+    end_date = end or datetime.now(timezone.utc).date().isoformat()
+
+    # Visit the public report page first so Cloudflare/session cookies are set.
+    _get_with_retries(sess, STOCKING_PAGE_URL, accept="text/html,application/xhtml+xml")
+
+    params = {
+        "start": start,
+        "end": end_date,
+        "region[]": region,
+        "sort": "date",
+        "dir": "desc",
+        "page": "1",
+        "per_page": "all",
+    }
+    resp = _get_with_retries(
+        sess,
+        RELEASES_URL,
+        params=params,
+        accept="application/json",
     )
-    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
-
-
-def parse_stocking_events(html: str) -> list[dict[str, Any]]:
-    """Parse the stocking report table out of the page HTML.
-
-    Returns a list of event dicts (each with the COLUMNS keys plus ``id``).
-    Returns an empty list if the table cannot be found.
-    """
-    soup = BeautifulSoup(html, "lxml")
-    table = soup.find("table", id="report_table")
-    if table is None:
-        logger.warning("Could not find #report_table in page HTML; site layout may have changed.")
+    payload = resp.json()
+    rows = payload.get("rows") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        logger.warning("Unexpected releases payload; site API may have changed.")
         return []
-
-    body = table.find("tbody")
-    rows = body.find_all("tr") if body else table.find_all("tr")
 
     events: list[dict[str, Any]] = []
     for row in rows:
-        cells = [cell.get_text(strip=True) for cell in row.find_all("td")]
-        if len(cells) < len(COLUMNS):
+        if not isinstance(row, dict):
             continue
-        event = dict(zip(COLUMNS, cells))
-        event["id"] = event_id(event)
-        events.append(event)
+        event = _normalize_release(row)
+        if event is not None:
+            events.append(event)
 
-    logger.info("Parsed %d stocking events from report.", len(events))
+    logger.info("Fetched %d stocking events from GoFishBC API.", len(events))
     return events
 
 
 def scrape_stocking_events(region: str = DEFAULT_REGION) -> list[dict[str, Any]]:
-    """High-level helper: fetch + parse stocking events for a region."""
-    html = fetch_page(region)
-    return parse_stocking_events(html)
+    """High-level helper: fetch stocking events for a region."""
+    return fetch_releases(region)
 
 
 if __name__ == "__main__":

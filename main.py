@@ -95,6 +95,17 @@ def main() -> int:
         save_seen_ids(current_ids)
         return 0
 
+    # If the report source or id scheme changes, none of the stored ids will
+    # match. Re-seed instead of treating the entire history as new stockings.
+    if seen_ids.isdisjoint(current_ids):
+        logger.warning(
+            "No overlap between stored ids and the current report; "
+            "re-seeding %d events without sending a notification.",
+            len(current_ids),
+        )
+        save_seen_ids(current_ids)
+        return 0
+
     new_events = [event for event in events if event["id"] not in seen_ids]
 
     if not new_events:

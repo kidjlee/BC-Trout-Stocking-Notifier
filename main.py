@@ -1,8 +1,7 @@
 """Entry point: scrape GoFishBC, detect new stockings, notify via Telegram.
 
-Run by GitHub Actions on a daily schedule. Designed to fail *soft*: any scrape
-or network error is logged and the process exits 0 so the workflow stays green
-and the persisted state file is never corrupted.
+Run by GitHub Actions on a daily schedule. Scrape, decode, payload, and empty
+report failures exit non-zero and leave persisted state files unchanged.
 """
 
 from __future__ import annotations
@@ -10,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +26,7 @@ logger = logging.getLogger("fish-notifier")
 DATA_FILE = Path(__file__).parent / "data" / "seen_events.json"
 HEARTBEAT_FILE = Path(__file__).parent / "data" / "last_run.txt"
 REGION = scraper.DEFAULT_REGION
+LEGACY_SHA1_ID = re.compile(r"^[0-9a-f]{16}$")
 
 
 def write_heartbeat() -> None:
@@ -70,22 +71,28 @@ def save_seen_ids(seen_ids: set[str]) -> None:
     logger.info("Saved %d seen event ids to %s.", len(seen_ids), DATA_FILE)
 
 
+def stored_ids_are_legacy_sha1(seen_ids: set[str]) -> bool:
+    """Return True when every stored id is a legacy 16-char hex SHA-1."""
+    return bool(seen_ids) and all(LEGACY_SHA1_ID.fullmatch(event_id) for event_id in seen_ids)
+
+
 def main() -> int:
     load_dotenv()
-    write_heartbeat()
 
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
 
     try:
         events: list[dict[str, Any]] = scraper.scrape_stocking_events(REGION)
-    except Exception as exc:  # noqa: BLE001 - never crash the workflow on scrape failure
-        logger.warning("Scrape failed, exiting without changes: %s", exc)
-        return 0
+    except Exception as exc:  # noqa: BLE001 - surface scrape/payload failures to the workflow
+        logger.error("Scrape failed, exiting without changes: %s", exc)
+        return 1
 
     if not events:
-        logger.warning("No events parsed (possible site change or empty report); nothing to do.")
-        return 0
+        logger.error("No events parsed (possible site change or empty report); nothing to do.")
+        return 1
+
+    write_heartbeat()
 
     seen_ids, is_first_run = load_seen_ids()
     current_ids = {event["id"] for event in events}
@@ -95,12 +102,12 @@ def main() -> int:
         save_seen_ids(current_ids)
         return 0
 
-    # If the report source or id scheme changes, none of the stored ids will
-    # match. Re-seed instead of treating the entire history as new stockings.
-    if seen_ids.isdisjoint(current_ids):
+    # Re-seed only when migrating off the legacy HTML-table SHA-1 ids. A
+    # disjoint numeric API response is treated as genuinely new events.
+    if seen_ids.isdisjoint(current_ids) and stored_ids_are_legacy_sha1(seen_ids):
         logger.warning(
-            "No overlap between stored ids and the current report; "
-            "re-seeding %d events without sending a notification.",
+            "Stored ids are legacy 16-char SHA-1 hashes with no overlap against "
+            "the current report; re-seeding %d events without sending a notification.",
             len(current_ids),
         )
         save_seen_ids(current_ids)

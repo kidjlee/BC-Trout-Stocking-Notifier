@@ -36,6 +36,14 @@ MAX_ATTEMPTS = 3
 BACKOFF_BASE_SECONDS = 2
 REQUEST_TIMEOUT_SECONDS = 30
 
+# JSON decode failures are transient (truncated bodies, HTML error pages) and
+# should be retried with the same backoff as HTTP/network errors.
+_RETRYABLE_ERRORS = (requests.RequestException, ValueError)
+
+
+class ReleasesPayloadError(ValueError):
+    """Raised when the releases API returns a malformed or truncated payload."""
+
 
 def _headers(*, accept: str) -> dict[str, str]:
     return {
@@ -43,6 +51,12 @@ def _headers(*, accept: str) -> dict[str, str]:
         "Accept": accept,
         "Referer": STOCKING_PAGE_URL,
     }
+
+
+def _sleep_before_retry(attempt: int) -> None:
+    sleep_for = BACKOFF_BASE_SECONDS ** attempt
+    logger.info("Retrying in %ds...", sleep_for)
+    time.sleep(sleep_for)
 
 
 def _get_with_retries(
@@ -68,9 +82,36 @@ def _get_with_retries(
             last_error = exc
             logger.warning("Fetch attempt %d failed: %s", attempt, exc)
             if attempt < MAX_ATTEMPTS:
-                sleep_for = BACKOFF_BASE_SECONDS ** attempt
-                logger.info("Retrying in %ds...", sleep_for)
-                time.sleep(sleep_for)
+                _sleep_before_retry(attempt)
+
+    raise last_error if last_error else RuntimeError(f"Failed to fetch {url}")
+
+
+def _get_json_with_retries(
+    session: requests.Session,
+    url: str,
+    *,
+    params: dict[str, str] | None = None,
+    accept: str,
+) -> Any:
+    """GET a URL and parse JSON, retrying HTTP, network, and decode errors."""
+    last_error: Exception | None = None
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            logger.info("GET %s (attempt %d/%d)", url, attempt, MAX_ATTEMPTS)
+            resp = session.get(
+                url,
+                params=params,
+                headers=_headers(accept=accept),
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except _RETRYABLE_ERRORS as exc:
+            last_error = exc
+            logger.warning("Fetch attempt %d failed: %s", attempt, exc)
+            if attempt < MAX_ATTEMPTS:
+                _sleep_before_retry(attempt)
 
     raise last_error if last_error else RuntimeError(f"Failed to fetch {url}")
 
@@ -97,6 +138,47 @@ def _normalize_release(row: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _incomplete_is_set(incomplete: Any) -> bool:
+    """Return True when the API marks the payload as incomplete."""
+    if incomplete is None or incomplete is False:
+        return False
+    if incomplete in ("", 0, [], {}):
+        return False
+    return bool(incomplete)
+
+
+def _validate_releases_payload(payload: Any) -> list[Any]:
+    """Return ``rows`` from a complete releases payload, or raise."""
+    if not isinstance(payload, dict):
+        raise ReleasesPayloadError(
+            f"Releases payload is not a JSON object (got {type(payload).__name__})."
+        )
+
+    rows = payload.get("rows")
+    if not isinstance(rows, list):
+        raise ReleasesPayloadError("Releases payload is missing a list 'rows' field.")
+
+    incomplete = payload.get("incomplete")
+    if _incomplete_is_set(incomplete):
+        raise ReleasesPayloadError(
+            f"Releases payload is incomplete: {incomplete!r}."
+        )
+
+    if "total" in payload and payload.get("total") is not None:
+        try:
+            total = int(payload["total"])
+        except (TypeError, ValueError) as exc:
+            raise ReleasesPayloadError(
+                f"Releases payload has a non-integer total: {payload.get('total')!r}."
+            ) from exc
+        if len(rows) < total:
+            raise ReleasesPayloadError(
+                f"Truncated releases payload: got {len(rows)} rows but total is {total}."
+            )
+
+    return rows
+
+
 def fetch_releases(
     region: str = DEFAULT_REGION,
     *,
@@ -120,17 +202,13 @@ def fetch_releases(
         "page": "1",
         "per_page": "all",
     }
-    resp = _get_with_retries(
+    payload = _get_json_with_retries(
         sess,
         RELEASES_URL,
         params=params,
         accept="application/json",
     )
-    payload = resp.json()
-    rows = payload.get("rows") if isinstance(payload, dict) else None
-    if not isinstance(rows, list):
-        logger.warning("Unexpected releases payload; site API may have changed.")
-        return []
+    rows = _validate_releases_payload(payload)
 
     events: list[dict[str, Any]] = []
     for row in rows:
